@@ -1,0 +1,16 @@
+{
+  "settings": {"vulnerabilities": true, "timeout_sec": 900, "analyser_timeout_sec": 600},
+  "streams": [
+    {"target": "setfit",
+     "address": {"name": "setfit", "url": "huggingface/setfit", "url_type": "repository",
+                 "poll_interval_sec": 0, "ai_models": true, "python_usage": true}},
+    {"target": "cyclonedx",
+     "address": {"name": "cyclonedx.json", "url_type": "sbom", "poll_interval_sec": 0},
+     "files": {"document": "tests/sbom/cyclonedx.json"}},
+    {"target": "spdx",
+     "address": {"name": "firmware.spdx", "url_type": "sbom", "poll_interval_sec": 0},
+     "files": {"document": "tests/sbom/firmware.spdx"}}
+  ],
+  "actions": {"run_scan": {"target": "setfit"}},
+  "expect_rows": {"outputs": ["packages", "vulnerabilities", "metadata", "ai-models", "python-usage", "analysers"], "within": 900}
+}

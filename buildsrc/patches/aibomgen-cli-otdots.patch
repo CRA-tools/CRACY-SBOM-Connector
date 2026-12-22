@@ -1,0 +1,553 @@
+diff --git a/internal/builder/bom_builder.go b/internal/builder/bom_builder.go
+index 65affe6..3fb9a9e 100644
+--- a/internal/builder/bom_builder.go
++++ b/internal/builder/bom_builder.go
+@@ -73,6 +73,7 @@ func (b BOMBuilder) BuildDataset(ctx DatasetBuildContext) (*cdx.Component, error
+ 		Scan:      ctx.Scan,
+ 		HF:        ctx.HF,
+ 		Readme:    ctx.Readme,
++		Tree:      ctx.Tree,
+ 	}
+ 	tgt := metadata.DatasetTarget{Component: comp}
+ 
+diff --git a/internal/builder/context.go b/internal/builder/context.go
+index eb51b81..986fd0f 100644
+--- a/internal/builder/context.go
++++ b/internal/builder/context.go
+@@ -21,4 +21,5 @@ type DatasetBuildContext struct {
+ 	Scan      scanner.Discovery
+ 	HF        *fetcher.DatasetAPIResponse
+ 	Readme    *fetcher.DatasetReadmeCard
++	Tree      []fetcher.SecurityFileEntry
+ }
+diff --git a/internal/fetcher/dataset_tree_fetcher.go b/internal/fetcher/dataset_tree_fetcher.go
+index 9fe769a..4c8c5f9 100644
+--- a/internal/fetcher/dataset_tree_fetcher.go
++++ b/internal/fetcher/dataset_tree_fetcher.go
+@@ -2,6 +2,7 @@ package fetcher
+ 
+ import (
+ 	"net/http"
++	"net/url"
+ )
+ 
+ // DatasetTreeFetcher fetches the file tree with security metadata from the HF Hub.
+@@ -17,3 +18,8 @@ type DatasetTreeFetcher struct {
+ func (f *DatasetTreeFetcher) Fetch(datasetID string) ([]SecurityFileEntry, error) {
+ 	return fetchTree(httpClient(f.Client), HFBaseURL(f.BaseURL)+"/api/datasets/"+datasetID+"/tree/main", "dataset tree")
+ }
++
++// FetchRevision returns the dataset's file entries at a revision (branch, tag or commit).
++func (f *DatasetTreeFetcher) FetchRevision(datasetID, revision string) ([]SecurityFileEntry, error) {
++	return fetchTree(httpClient(f.Client), HFBaseURL(f.BaseURL)+"/api/datasets/"+datasetID+"/tree/"+url.PathEscape(revision), "dataset tree")
++}
+diff --git a/internal/fetcher/model_tree_fetcher.go b/internal/fetcher/model_tree_fetcher.go
+index 5caeee1..3d37bfe 100644
+--- a/internal/fetcher/model_tree_fetcher.go
++++ b/internal/fetcher/model_tree_fetcher.go
+@@ -12,14 +12,23 @@ import (
+ 
+ // SecurityFileEntry represents one file entry from the HF tree API when expand=true.
+ type SecurityFileEntry struct {
+-	Type               string              `json:"type"`
+-	OID                string              `json:"oid"`
+-	Size               int64               `json:"size"`
+-	Path               string              `json:"path"`
++	Type string   `json:"type"`
++	OID  string   `json:"oid"`
++	Size int64    `json:"size"`
++	Path string   `json:"path"`
++	LFS  *LFSInfo `json:"lfs"`
++	// Truncated marks the last entry of a list cut at maxTreePages pages.
++	Truncated          bool                `json:"-"`
+ 	LastCommit         SecurityCommit      `json:"lastCommit"`
+ 	SecurityFileStatus *SecurityFileStatus `json:"securityFileStatus"`
+ }
+ 
++// LFSInfo is a Git LFS file's pointer: OID is the SHA-256 of the file's bytes.
++type LFSInfo struct {
++	OID  string `json:"oid"`
++	Size int64  `json:"size"`
++}
++
+ // SecurityCommit is the last-commit metadata returned per file in the expanded tree.
+ type SecurityCommit struct {
+ 	ID    string `json:"id"`
+@@ -97,7 +106,13 @@ func fetchTree(client *http.Client, apiURL, label string) ([]SecurityFileEntry,
+ 	var all []SecurityFileEntry
+ 	cursor := ""
+ 
+-	for page := 0; page < maxTreePages; page++ {
++	for page := 0; ; page++ {
++		if page == maxTreePages {
++			if len(all) > 0 {
++				all[len(all)-1].Truncated = true
++			}
++			break
++		}
+ 		u, err := url.Parse(apiURL)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("parse %s url: %w", label, err)
+diff --git a/internal/fetcher/tree_lfs_test.go b/internal/fetcher/tree_lfs_test.go
+new file mode 100644
+index 0000000..280f4ba
+--- /dev/null
++++ b/internal/fetcher/tree_lfs_test.go
+@@ -0,0 +1,35 @@
++package fetcher
++
++import (
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestTreeFetcher_LFSAndCutList(t *testing.T) {
++	var revs []string
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		revs = append(revs, r.URL.Path)
++		w.Header().Set("Content-Type", "application/json")
++		w.Header().Set("Link", `<http://`+r.Host+r.URL.Path+`?cursor=more>; rel="next"`) // always another page
++		fmt.Fprint(w, `[{"type":"file","path":"data.parquet","lfs":{"oid":"abc","size":7}}]`)
++	}))
++	defer srv.Close()
++
++	entries, err := (&DatasetTreeFetcher{BaseURL: srv.URL}).FetchRevision("org/ds", "c0ffee")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if revs[0] != "/api/datasets/org/ds/tree/c0ffee" {
++		t.Fatalf("path = %q", revs[0])
++	}
++	if len(entries) != maxTreePages || entries[0].LFS == nil || entries[0].LFS.OID != "abc" || entries[0].LFS.Size != 7 {
++		t.Fatalf("entries = %d, first %+v", len(entries), entries[0])
++	}
++	for i, e := range entries {
++		if e.Truncated != (i == len(entries)-1) {
++			t.Fatalf("entry %d Truncated = %v: only the last of a cut list is marked", i, e.Truncated)
++		}
++	}
++}
+diff --git a/internal/metadata/core.go b/internal/metadata/core.go
+index cb30f76..c76ea6d 100644
+--- a/internal/metadata/core.go
++++ b/internal/metadata/core.go
+@@ -113,6 +113,8 @@ type DatasetSource struct {
+ 	Scan      scanner.Discovery
+ 	HF        *fetcher.DatasetAPIResponse
+ 	Readme    *fetcher.DatasetReadmeCard
++	// Tree is the dataset's file list at HF.SHA; empty when it was not read.
++	Tree []fetcher.SecurityFileEntry
+ }
+ 
+ // DatasetTarget is the dataset component being built.
+diff --git a/internal/metadata/fields_component.go b/internal/metadata/fields_component.go
+index 2f51304..38fa1b7 100644
+--- a/internal/metadata/fields_component.go
++++ b/internal/metadata/fields_component.go
+@@ -166,14 +166,11 @@ func componentFields() []FieldSpec {
+ 			Weight: 1.0,
+ 			Sources: []func(Source) (any, bool){
+ 				func(src Source) (any, bool) {
+-					if src.HF == nil {
+-						return nil, false
+-					}
+-					sha := strings.TrimSpace(src.HF.SHA)
+-					if sha == "" {
+-						return nil, false
++					sha := ""
++					if src.HF != nil {
++						sha = src.HF.SHA
+ 					}
+-					return sha, true
++					return fileDigests(sha, src.SecurityTree, isWeightFile, "huggingface:weight-files")
+ 				},
+ 			},
+ 			Parse: func(value string) (any, error) {
+@@ -517,6 +514,10 @@ func applyLicenses(c *cdx.Component, input applyInput, baseURL string) error {
+ }
+ 
+ func applyHash(c *cdx.Component, input applyInput, _ string) error {
++	if d, ok := input.Value.(componentDigests); ok {
++		applyDigests(c, d)
++		return nil
++	}
+ 	sha, _ := input.Value.(string)
+ 	sha = strings.TrimSpace(sha)
+ 	if sha == "" {
+diff --git a/internal/metadata/fields_dataset.go b/internal/metadata/fields_dataset.go
+index b5bdb78..e5a79cc 100644
+--- a/internal/metadata/fields_dataset.go
++++ b/internal/metadata/fields_dataset.go
+@@ -557,11 +557,7 @@ func DatasetRegistry() []DatasetFieldSpec {
+ 					if src.HF == nil {
+ 						return nil, false
+ 					}
+-					sha := strings.TrimSpace(src.HF.SHA)
+-					if sha == "" {
+-						return nil, false
+-					}
+-					return sha, true
++					return fileDigests(src.HF.SHA, src.Tree, anyFile, "huggingface:data-files")
+ 				},
+ 			},
+ 			Parse: func(value string) (any, error) {
+diff --git a/internal/metadata/fields_digests.go b/internal/metadata/fields_digests.go
+new file mode 100644
+index 0000000..7effc3a
+--- /dev/null
++++ b/internal/metadata/fields_digests.go
+@@ -0,0 +1,106 @@
++package metadata
++
++import (
++	"sort"
++	"strconv"
++	"strings"
++
++	cdx "github.com/CycloneDX/cyclonedx-go"
++	"github.com/idlab-discover/aibomgen-cli/internal/fetcher"
++)
++
++// maxFileDigests caps the SHA-256 hashes written on one component.
++const maxFileDigests = 100
++
++// weightExts names the model weight formats whose files are hashed.
++var weightExts = []string{".safetensors", ".bin", ".gguf", ".onnx", ".pt", ".pth", ".h5"}
++
++// componentDigests is a component's hashes: the repository's commit id (written as
++// SHA-1, as before) and the SHA-256 Hugging Face gives for each kept LFS file.
++// CountProp, set only when the file list was read, names the property that holds
++// the number of kept files, followed by "+" when the list was cut at maxTreePages.
++type componentDigests struct {
++	Commit    string
++	SHA256    []string
++	CountProp string
++	Count     int
++	Cut       bool // the file list was cut: Count is of the files read
++}
++
++// isWeightFile reports whether path names a model weight file.
++func isWeightFile(path string) bool {
++	p := strings.ToLower(path)
++	for _, ext := range weightExts {
++		if strings.HasSuffix(p, ext) {
++			return true
++		}
++	}
++	return false
++}
++
++// anyFile keeps every LFS file (datasets).
++func anyFile(string) bool { return true }
++
++// fileDigests returns the commit id and the SHA-256 of each LFS file of tree that keep
++// accepts, in path order, each digest once, at most maxFileDigests. An empty tree
++// means the list was not read: no digest and no count. ok is false when nothing is known.
++func fileDigests(commit string, tree []fetcher.SecurityFileEntry, keep func(string) bool, countProp string) (any, bool) {
++	d := componentDigests{Commit: strings.TrimSpace(commit)}
++	if len(tree) > 0 {
++		d.CountProp = countProp
++		files := make([]fetcher.SecurityFileEntry, 0, len(tree))
++		for _, e := range tree {
++			d.Cut = d.Cut || e.Truncated
++			if e.Type == "file" && e.LFS != nil && isSHA256(e.LFS.OID) && keep(e.Path) {
++				files = append(files, e)
++			}
++		}
++		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
++		d.Count = len(files)
++		seen := map[string]bool{}
++		for _, e := range files {
++			oid := strings.ToLower(e.LFS.OID)
++			if !seen[oid] && len(d.SHA256) < maxFileDigests {
++				seen[oid] = true
++				d.SHA256 = append(d.SHA256, oid)
++			}
++		}
++	}
++	if d.Commit == "" && d.CountProp == "" {
++		return nil, false
++	}
++	return d, true
++}
++
++func isSHA256(s string) bool {
++	if len(s) != 64 {
++		return false
++	}
++	for _, r := range strings.ToLower(s) {
++		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
++			return false
++		}
++	}
++	return true
++}
++
++// applyDigests writes d's hashes and its file count on c.
++func applyDigests(c *cdx.Component, d componentDigests) {
++	var hs []cdx.Hash
++	if d.Commit != "" {
++		hs = append(hs, cdx.Hash{Algorithm: cdx.HashAlgoSHA1, Value: d.Commit})
++	}
++	for _, v := range d.SHA256 {
++		hs = append(hs, cdx.Hash{Algorithm: cdx.HashAlgoSHA256, Value: v})
++	}
++	if len(hs) > 0 {
++		c.Hashes = &hs
++	}
++	if d.CountProp != "" {
++		n := strconv.Itoa(d.Count)
++		if d.Cut {
++			n += "+"
++		}
++		setProperty(c, d.CountProp, n)
++	}
++}
+diff --git a/internal/metadata/fields_digests_test.go b/internal/metadata/fields_digests_test.go
+new file mode 100644
+index 0000000..ec0a330
+--- /dev/null
++++ b/internal/metadata/fields_digests_test.go
+@@ -0,0 +1,138 @@
++package metadata
++
++import (
++	"fmt"
++	"strings"
++	"testing"
++
++	cdx "github.com/CycloneDX/cyclonedx-go"
++	"github.com/idlab-discover/aibomgen-cli/internal/fetcher"
++)
++
++func lfsFile(path, oid string) fetcher.SecurityFileEntry {
++	return fetcher.SecurityFileEntry{Type: "file", Path: path, LFS: &fetcher.LFSInfo{OID: oid}}
++}
++
++func oid(c byte) string { return strings.Repeat(string(c), 64) }
++
++func spec(key Key) FieldSpec {
++	for _, s := range Registry() {
++		if s.Key == key {
++			return s
++		}
++	}
++	panic(key)
++}
++
++func dsSpec(key DatasetKey) DatasetFieldSpec {
++	for _, s := range DatasetRegistry() {
++		if s.Key == key {
++			return s
++		}
++	}
++	panic(key)
++}
++
++func props(c *cdx.Component) map[string]string {
++	out := map[string]string{}
++	if c.Properties != nil {
++		for _, p := range *c.Properties {
++			out[p.Name] = p.Value
++		}
++	}
++	return out
++}
++
++func TestComponentHashesWeightFileDigests(t *testing.T) {
++	tree := []fetcher.SecurityFileEntry{
++		lfsFile("pytorch_model.bin", oid('b')),
++		lfsFile("model.safetensors", oid('a')),
++		lfsFile("onnx/model.onnx", oid('c')),
++		lfsFile("copy/model.safetensors", oid('a')), // same digest: written once, counted
++		lfsFile("tokenizer.json", oid('d')),         // not a weight file
++		{Type: "file", Path: "small.bin"},           // not in LFS: no digest
++		lfsFile("odd.pt", "not-a-sha256"),
++		{Type: "file", Path: ".gitattributes"},
++	}
++	c := &cdx.Component{}
++	ApplyFromSources(spec(ComponentHashes), Source{HF: &fetcher.ModelAPIResponse{SHA: "c0ffee"}, SecurityTree: tree}, Target{Component: c})
++	var got []string
++	for _, h := range *c.Hashes {
++		got = append(got, string(h.Algorithm)+":"+h.Value[:1])
++	}
++	want := "SHA-1:c SHA-256:a SHA-256:c SHA-256:b"
++	if strings.Join(got, " ") != want {
++		t.Fatalf("hashes = %v, want %s", got, want)
++	}
++	if n := props(c)["huggingface:weight-files"]; n != "4" {
++		t.Fatalf("huggingface:weight-files = %q, want 4", n)
++	}
++}
++
++func TestComponentHashesCapAndUnreadTree(t *testing.T) {
++	var tree []fetcher.SecurityFileEntry
++	for i := 0; i < 150; i++ {
++		tree = append(tree, lfsFile(fmt.Sprintf("shard-%03d.safetensors", i), fmt.Sprintf("%064x", i)))
++	}
++	c := &cdx.Component{}
++	ApplyFromSources(spec(ComponentHashes), Source{HF: &fetcher.ModelAPIResponse{SHA: "c0ffee"}, SecurityTree: tree}, Target{Component: c})
++	if len(*c.Hashes) != 1+maxFileDigests || props(c)["huggingface:weight-files"] != "150" {
++		t.Fatalf("capped: %d hashes, count %q", len(*c.Hashes), props(c)["huggingface:weight-files"])
++	}
++
++	// A file list cut at maxTreePages: the count says it is of the files read.
++	tree[len(tree)-1].Truncated = true
++	c = &cdx.Component{}
++	ApplyFromSources(spec(ComponentHashes), Source{HF: &fetcher.ModelAPIResponse{SHA: "c0ffee"}, SecurityTree: tree}, Target{Component: c})
++	if n := props(c)["huggingface:weight-files"]; n != "150+" {
++		t.Fatalf("cut list: count %q, want 150+", n)
++	}
++
++	// The file list not read: the commit id only, and no count.
++	c = &cdx.Component{}
++	ApplyFromSources(spec(ComponentHashes), Source{HF: &fetcher.ModelAPIResponse{SHA: "c0ffee"}}, Target{Component: c})
++	if len(*c.Hashes) != 1 || (*c.Hashes)[0].Algorithm != cdx.HashAlgoSHA1 {
++		t.Fatalf("unread tree: hashes = %+v", *c.Hashes)
++	}
++	if _, ok := props(c)["huggingface:weight-files"]; ok {
++		t.Fatal("unread tree: a count was written")
++	}
++
++	// Read, no weight file: count 0, no SHA-256.
++	c = &cdx.Component{}
++	ApplyFromSources(spec(ComponentHashes), Source{HF: &fetcher.ModelAPIResponse{SHA: "c0ffee"}, SecurityTree: []fetcher.SecurityFileEntry{{Type: "file", Path: "README.md"}}}, Target{Component: c})
++	if len(*c.Hashes) != 1 || props(c)["huggingface:weight-files"] != "0" {
++		t.Fatalf("no weight file: hashes %+v, props %v", *c.Hashes, props(c))
++	}
++
++	// Nothing from Hugging Face: nothing written.
++	c = &cdx.Component{}
++	ApplyFromSources(spec(ComponentHashes), Source{}, Target{Component: c})
++	if c.Hashes != nil || c.Properties != nil {
++		t.Fatalf("offline: %+v", c)
++	}
++}
++
++func TestDatasetHashesDataFileDigests(t *testing.T) {
++	c := &cdx.Component{}
++	src := DatasetSource{HF: &fetcher.DatasetAPIResponse{SHA: "d00d"}, Tree: []fetcher.SecurityFileEntry{
++		lfsFile("data/train-00000.parquet", oid('e')), {Type: "file", Path: "README.md"},
++	}}
++	ApplyDatasetFromSources(dsSpec(DatasetHashes), src, DatasetTarget{Component: c})
++	if len(*c.Hashes) != 2 || (*c.Hashes)[1].Algorithm != cdx.HashAlgoSHA256 || (*c.Hashes)[1].Value != oid('e') {
++		t.Fatalf("dataset hashes = %+v", *c.Hashes)
++	}
++	if props(c)["huggingface:data-files"] != "1" {
++		t.Fatalf("dataset props = %v", props(c))
++	}
++}
++
++func TestApplyHashUserValueStaysSHA1(t *testing.T) {
++	c := &cdx.Component{}
++	if err := ApplyUserValue(spec(ComponentHashes), "abc", Target{Component: c}); err != nil {
++		t.Fatal(err)
++	}
++	if len(*c.Hashes) != 1 || (*c.Hashes)[0].Value != "abc" {
++		t.Fatalf("user value: %+v", *c.Hashes)
++	}
++}
+diff --git a/pkg/aibomgen/generator/generator.go b/pkg/aibomgen/generator/generator.go
+index 9a67a15..2889fc4 100644
+--- a/pkg/aibomgen/generator/generator.go
++++ b/pkg/aibomgen/generator/generator.go
+@@ -58,6 +58,9 @@ type fetcherSet struct {
+ 	modelTree interface {
+ 		FetchRevision(id, revision string) ([]fetcher.SecurityFileEntry, error)
+ 	}
++	datasetTree interface {
++		FetchRevision(id, revision string) ([]fetcher.SecurityFileEntry, error)
++	}
+ }
+ 
+ // ModelRef is a Hugging Face model ID with an optional revision (branch, tag or commit).
+@@ -96,6 +99,7 @@ func liveFetcherSet(httpClient *http.Client, baseURL string) fetcherSet {
+ 		datasetAPI:    &fetcher.DatasetAPIFetcher{Client: httpClient, BaseURL: baseURL},
+ 		datasetReadme: &fetcher.DatasetReadmeFetcher{Client: httpClient, BaseURL: baseURL},
+ 		modelTree:     &fetcher.ModelTreeFetcher{Client: httpClient, BaseURL: baseURL},
++		datasetTree:   &fetcher.DatasetTreeFetcher{Client: httpClient, BaseURL: baseURL},
+ 	}
+ }
+ 
+@@ -431,11 +435,19 @@ func buildDatasetComponents(fetchers fetcherSet, bomBuilder bomBuilder, bom *cdx
+ 		}
+ 		dsReadme, _ := fetchers.datasetReadme.Fetch(resolvedID)
+ 
++		// The file list at the dataset's commit, for its digests; best-effort, and only
++		// with a commit, so the digests are of the revision the component records.
++		var dsTree []fetcher.SecurityFileEntry
++		if sha := strings.TrimSpace(dsResp.SHA); sha != "" && fetchers.datasetTree != nil {
++			dsTree, _ = fetchers.datasetTree.FetchRevision(resolvedID, sha)
++		}
++
+ 		dsCtx := builder.DatasetBuildContext{
+ 			DatasetID: resolvedID,
+ 			Scan:      scanner.Discovery{ID: dsID, Name: dsID, Type: "dataset"},
+ 			HF:        dsResp,
+ 			Readme:    dsReadme,
++			Tree:      dsTree,
+ 		}
+ 
+ 		dsComp, err := bomBuilder.BuildDataset(dsCtx)
+diff --git a/pkg/aibomgen/generator/generator_refs_test.go b/pkg/aibomgen/generator/generator_refs_test.go
+index 78faf55..a0f71dc 100644
+--- a/pkg/aibomgen/generator/generator_refs_test.go
++++ b/pkg/aibomgen/generator/generator_refs_test.go
+@@ -360,3 +360,55 @@ func TestBuildFromModelIDs_DatasetTagFallback(t *testing.T) {
+ 		t.Fatalf("dangling refs: %v", dangling)
+ 	}
+ }
++
++// datasetTreeFetcher records the revisions asked for and answers one LFS file.
++type datasetTreeFetcher struct{ revisions []string }
++
++func (f *datasetTreeFetcher) FetchRevision(id, revision string) ([]fetcher.SecurityFileEntry, error) {
++	f.revisions = append(f.revisions, id+"@"+revision)
++	return []fetcher.SecurityFileEntry{{Type: "file", Path: "data/train.parquet", LFS: &fetcher.LFSInfo{OID: strings.Repeat("e", 64)}}}, nil
++}
++
++func TestBuildFromModelIDs_DatasetDigestsAtItsCommit(t *testing.T) {
++	t.Parallel()
++	api := &mockModelAPIFetcher{fetchFunc: func(id string) (*fetcher.ModelAPIResponse, error) {
++		return &fetcher.ModelAPIResponse{ID: "org/model", SHA: "abc", CardData: map[string]any{"datasets": []any{"wikipedia", "nosha"}}}, nil
++	}}
++	fs := hfLikeFetchers(api)
++	fs.datasetAPI = &mockDatasetAPIFetcher{fetchFunc: func(id string) (*fetcher.DatasetAPIResponse, error) {
++		if id == "nosha" {
++			return &fetcher.DatasetAPIResponse{ID: "org/nosha"}, nil
++		}
++		return &fetcher.DatasetAPIResponse{ID: "legacy-datasets/wikipedia", SHA: wikiSHA}, nil
++	}}
++	tree := &datasetTreeFetcher{}
++	fs.datasetTree = tree
++	boms, err := withFetchers(fs).buildFromModelIDs([]string{"org/model"}, GenerateOptions{})
++	if err != nil || len(boms) != 1 {
++		t.Fatalf("BuildFromModelIDs = %d boms, err %v", len(boms), err)
++	}
++	if !reflect.DeepEqual(tree.revisions, []string{"legacy-datasets/wikipedia@" + wikiSHA}) {
++		t.Fatalf("dataset trees fetched = %v (none without a commit)", tree.revisions)
++	}
++	if n := len(*boms[0].BOM.Components); n != 2 {
++		t.Fatalf("data components = %d, want 2", n)
++	}
++	for _, c := range *boms[0].BOM.Components {
++		var algs []string
++		if c.Hashes != nil {
++			for _, h := range *c.Hashes {
++				algs = append(algs, string(h.Algorithm))
++			}
++		}
++		switch c.Name {
++		case "legacy-datasets/wikipedia", "wikipedia":
++			if strings.Join(algs, ",") != "SHA-1,SHA-256" {
++				t.Fatalf("%s hashes = %v", c.Name, algs)
++			}
++		default:
++			if len(algs) != 0 {
++				t.Fatalf("%s (no commit) hashes = %v", c.Name, algs)
++			}
++		}
++	}
++}

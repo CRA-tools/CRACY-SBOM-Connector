@@ -1,0 +1,4 @@
+#!/bin/sh
+# The author's tests, run by `otconn test` before the contract harness.
+cd "$(dirname "$0")/.." || exit 1
+exec env PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py'

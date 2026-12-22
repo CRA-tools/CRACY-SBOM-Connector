@@ -1,0 +1,19 @@
+#!/usr/bin/python3
+# The entry program connector.json names: puts src/ on the import path and
+# answers the host over the contract (fd 3). Python's standard library only:
+# an edge runs it with its own /usr/bin/python3.
+import os
+import sys
+
+if sys.version_info < (3, 8):
+    sys.stderr.write("this connector needs Python 3.8 or later; %s is %s\n"
+                     % (sys.executable, sys.version.split()[0]))
+    sys.exit(1)
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
+
+from otconn_sdk import run  # noqa: E402
+from sbom.connector import SbomConnector  # noqa: E402
+
+run(SbomConnector())

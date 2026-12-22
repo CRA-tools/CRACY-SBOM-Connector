@@ -1,0 +1,197 @@
+diff --git a/app/sbom/package_information/DependencyWheelInspector.scala b/app/sbom/package_information/DependencyWheelInspector.scala
+index 19baddb..9935fc6 100644
+--- a/app/sbom/package_information/DependencyWheelInspector.scala
++++ b/app/sbom/package_information/DependencyWheelInspector.scala
+@@ -1,7 +1,5 @@
+ package sbom.package_information
+ 
+-import org.jsoup.*
+-import org.jsoup.nodes.{Document, Element}
+ import java.io.File
+ import java.net.{HttpURLConnection, URI, URL}
+ import java.nio.file.Path
+@@ -18,45 +16,55 @@ import app.PathLocations
+ // install the dependency itself.
+ object DependencyWheelInspector {
+ 
+-  private def extractWheelUrl(anchorElement: Element): Option[String] = {
+-    val anchorValue = anchorElement.nodeValue()
+-    if (anchorValue.endsWith(".whl")) {
+-      val maybeHref = anchorElement.attr("abs:href")
+-      if (maybeHref.nonEmpty) {
+-        Some(maybeHref)
+-      } else {
+-        None
+-      }
+-    } else {
+-      None
+-    }
+-  }
++  // OtDots: a wheel larger than this is not downloaded (torch, tensorflow); the package is
++  // reported on standard error as SKIPPED-LARGE and keeps the fallback module name.
++  private val maxWheelBytes: Long = 256L * 1024 * 1024
+ 
+-  private def findAnyLinkToWheel(document: Document): Option[String] = {
+-    // Find any anchor link that ends in ".whl", as it will likely refer to the wheel package
+-    val anchors = document.select("a").asList.asScala
+-    val optUrlToWheel: Option[String] = anchors.foldLeft(None)((acc, anchorElement) => acc match {
+-      case Some(link) => Some(link)
+-      case None => extractWheelUrl(anchorElement)
+-    })
+-    optUrlToWheel
+-  }
++  // OtDots: the lookup of one package failed for a passing reason (a connection error, or an
++  // HTTP status other than 404). Printed once per package so the caller can count them.
++  private def lookupFailed(what: String): Unit = System.err.println(s"LOOKUP-FAILED $what")
+ 
+   // From: https://stackoverflow.com/a/51976194
+-  private def downloadInto(url: URL, file: File): Boolean = {
++  private def downloadInto(url: URL, file: File, pkg: String): Boolean = {
+     try {
+       val connection = url.openConnection().asInstanceOf[HttpURLConnection]
+       connection.setConnectTimeout(5000)
+       connection.setReadTimeout(5000)
+       connection.connect()
+-      if (connection.getResponseCode >= 400)
++      val code = connection.getResponseCode
++      if (code >= 400) {
++        if (code != 404) lookupFailed(pkg)
++        false
++      } else if (connection.getContentLengthLong > maxWheelBytes) {
++        System.err.println(s"SKIPPED-LARGE $pkg")
+         false
+-      else {
+-        (url #> file).!!
+-        true
++      } else {
++        // OtDots: read the body of this same answer, so the wheel is downloaded once, and
++        // stop past maxWheelBytes even when the answer gave no length (a chunked answer).
++        val in = connection.getInputStream
++        val out = new java.io.FileOutputStream(file)
++        try {
++          val buf = new Array[Byte](64 * 1024)
++          var total = 0L
++          var n = in.read(buf)
++          while (n >= 0 && total + n <= maxWheelBytes) {
++            out.write(buf, 0, n)
++            total += n
++            n = in.read(buf)
++          }
++          if (n >= 0) {
++            System.err.println(s"SKIPPED-LARGE $pkg")
++            false
++          } else true
++        } finally {
++          out.close()
++          in.close()
++        }
+       }
+     } catch {
+-      case _: Throwable => false
++      case _: Throwable =>
++        lookupFailed(pkg)
++        false
+     }
+   }
+ 
+@@ -96,13 +104,13 @@ object DependencyWheelInspector {
+     }
+   }
+ 
+-  private def checkDependenciesOfLink(link: String): Option[Set[String]] = {
++  private def checkDependenciesOfLink(link: String, pkg: String): Option[Set[String]] = {
+     try {
+       var optDependencies: Option[Set[String]] = None
+       val url = URI.create(link).toURL
+       better.files.File.usingTemporaryFile() { tempFile =>
+         val asJavaFile = tempFile.toJava
+-        val success = downloadInto(url, asJavaFile)
++        val success = downloadInto(url, asJavaFile, pkg)
+         if (success) {
+           optDependencies = extractDependenciesWithPython(asJavaFile)
+         } else {
+@@ -115,18 +123,73 @@ object DependencyWheelInspector {
+     }
+   }
+ 
+-  def downloadDependencyWheel(urlToPipFiles: String): Set[String] = {
+-    try {
+-      val document = Jsoup.connect(urlToPipFiles).get()
+-      val optUrlToWheel: Option[String] = findAnyLinkToWheel(document)
+-      optUrlToWheel match {
+-        case Some(url) =>
+-          val dependencies = checkDependenciesOfLink(url)
+-          dependencies.getOrElse(Set())
+-        case None => Set()
++  // OtDots: the package's name and version, from https://pypi.org/project/<name>/<version>/.
++  // An unpinned requirement has no version (…/project/<name>//): the version is then "".
++  private def nameAndVersionOf(urlToPipFiles: String): Option[(String, String)] = {
++    val parts = urlToPipFiles.split("/project/", 2)
++    val segments = if (parts.length == 2) parts(1).split("/", -1) else Array.empty[String]
++    if (segments.nonEmpty && segments(0).nonEmpty) Some((segments(0), segments.lift(1).getOrElse(""))) else None
++  }
++
++  // OtDots: the package's project page now answers a client that is not a browser with a
++  // JavaScript check (HTTP 200, no links), so the wheel is found through PyPI's JSON API,
++  // https://pypi.org/pypi/<name>/<version>/json: an entry of its "urls" list whose packagetype
++  // is bdist_wheel, a py3-none-any one first. An answer that is not that JSON is a failed lookup.
++  // With no version, https://pypi.org/pypi/<name>/json: the latest release.
++  // OtDots: the API's address. Only a test sets it, on the JVM's command line
++  // (-Dotdots.pypi.base=http://127.0.0.1:<port>); the scan job never does.
++  private val pypiBase: String = sys.props.getOrElse("otdots.pypi.base", "https://pypi.org").stripSuffix("/")
++
++  private enum WheelLookup {
++    case Found(url: String)
++    case NoWheel
++    case Failed
++  }
++
++  private def findWheelWithApi(name: String, version: String): WheelLookup = {
++    val path = if (version.isEmpty) s"${name}/json" else s"${name}/${version}/json"
++    val api = URI.create(s"${pypiBase}/pypi/${path}").toURL
++    val connection = api.openConnection().asInstanceOf[HttpURLConnection]
++    connection.setConnectTimeout(5000)
++    connection.setReadTimeout(5000)
++    connection.setRequestProperty("Accept", "application/json")
++    val code = connection.getResponseCode
++    if (code == 404) WheelLookup.NoWheel
++    else if (code >= 400) WheelLookup.Failed
++    else {
++      val body = scala.io.Source.fromInputStream(connection.getInputStream, "UTF-8").mkString
++      io.circe.parser.parse(body).toOption.flatMap(_.hcursor.downField("urls").focus).flatMap(_.asArray) match {
++        case None => WheelLookup.Failed
++        case Some(files) =>
++          val wheels = files.flatMap { f =>
++            val c = f.hcursor
++            if (c.get[String]("packagetype").toOption.contains("bdist_wheel")) c.get[String]("url").toOption else None
++          }
++          wheels.find(_.endsWith("-py3-none-any.whl")).orElse(wheels.headOption) match {
++            case Some(url) => WheelLookup.Found(url)
++            case None => WheelLookup.NoWheel
++          }
+       }
+-    } catch {
+-      case _: Throwable => Set()
++    }
++  }
++
++  def downloadDependencyWheel(urlToPipFiles: String): Set[String] = {
++    nameAndVersionOf(urlToPipFiles) match {
++      case None => Set()
++      case Some((pkg, version)) =>
++        try {
++          findWheelWithApi(pkg, version) match {
++            case WheelLookup.Found(url) => checkDependenciesOfLink(url, pkg).getOrElse(Set())
++            case WheelLookup.NoWheel => Set()
++            case WheelLookup.Failed =>
++              lookupFailed(pkg)
++              Set()
++          }
++        } catch {
++          case _: Throwable =>
++            lookupFailed(pkg)
++            Set()
++        }
+     }
+   }
+ }

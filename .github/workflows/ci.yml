@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the bundled tools (pinned, checksum-verified)
+        run: ./build.sh amd64
+      - name: Unit and contract tests
+        run: tests/run
+
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: buildsrc/fetch/go.mod
+      - name: Known vulnerabilities in the Go modules (govulncheck)
+        working-directory: buildsrc/fetch
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

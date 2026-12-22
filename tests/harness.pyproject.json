@@ -1,0 +1,10 @@
+{
+  "settings": {"vulnerabilities": false, "timeout_sec": 900, "analyser_timeout_sec": 600},
+  "streams": [
+    {"target": "bertopic",
+     "address": {"name": "BERTopic", "url": "MaartenGr/BERTopic", "url_type": "repository",
+                 "poll_interval_sec": 0, "python_usage": true}}
+  ],
+  "actions": {"run_scan": {"target": "bertopic"}},
+  "expect_rows": {"outputs": ["packages", "metadata", "python-usage", "analysers"], "within": 900}
+}

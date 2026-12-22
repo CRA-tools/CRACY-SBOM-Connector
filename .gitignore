@@ -1,0 +1,8 @@
+# Built by build.sh for one architecture; `otconn package` rebuilds them.
+/tools
+/LICENSES/third-party/
+/dist/
+__pycache__/
+# Local secrets for `otconn test`, and signing keys
+/tests/harness.local.json
+*.key

@@ -1,0 +1,622 @@
+{
+  "contract": 2,
+  "id": "otdots.sbom",
+  "version": "1.2.13",
+  "repository": "https://github.com/otdots/sbom-connector",
+  "name": "SBOM and vulnerabilities",
+  "description": "Lists the packages of git repositories and registry images with Syft, or reads an uploaded CycloneDX or SPDX document, matches them against known vulnerabilities with Grype, and can run the CRACY analysers (AI models, Python usage, Ansible) on repositories.",
+  "publisher": "OtDots",
+  "platform": ">=0.0.0",
+  "arch": [
+    "amd64",
+    "arm64"
+  ],
+  "runtime": {
+    "kind": "bundled",
+    "entry": "bin/connector",
+    "args": []
+  },
+  "capabilities": [
+    "subscribe",
+    "actions"
+  ],
+  "settings": {
+    "type": "object",
+    "properties": {
+      "timeout_sec": {
+        "type": "integer",
+        "title": "Scan time limit (seconds)",
+        "description": "The longest one scan of a target may take: fetching, listing packages and matching vulnerabilities.",
+        "default": 600,
+        "minimum": 30,
+        "maximum": 7200
+      },
+      "analyser_timeout_sec": {
+        "type": "integer",
+        "title": "Analyser time limit (seconds)",
+        "description": "The longest one analyser may take on one repository.",
+        "default": 600,
+        "minimum": 60,
+        "maximum": 7200
+      },
+      "retain_days": {
+        "type": "integer",
+        "title": "Keep stored SBOMs (days)",
+        "description": "How long the SBOM of a commit is kept for re-matching without a new clone; 0 keeps them until the target is removed.",
+        "default": 180,
+        "minimum": 0,
+        "maximum": 3650
+      },
+      "vulnerabilities": {
+        "type": "boolean",
+        "title": "Match vulnerabilities",
+        "description": "Match every package list against Grype's vulnerability database: one read-only copy (about 4 GB) on each edge, which the edge downloads from Anchore once a day and every SBOM connection of this version reads.",
+        "default": true
+      }
+    }
+  },
+  "addresses": [
+    {
+      "kind": "stream",
+      "label": "{url}{document}",
+      "schema": {
+        "type": "object",
+        "required": [
+          "url_type"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "url": {
+            "type": "string",
+            "title": "Repository or image",
+            "description": "A public https git repository (https://host/owner/repo, github.com/owner/repo or owner/repo) or a registry image (alpine:3.20, ghcr.io/owner/image:tag). Not used for Kind sbom."
+          },
+          "url_type": {
+            "enum": [
+              "repository",
+              "image",
+              "sbom"
+            ],
+            "title": "Kind",
+            "default": "repository"
+          },
+          "document": {
+            "type": "string",
+            "title": "Document",
+            "description": "A CycloneDX or SPDX document (JSON, XML or SPDX tag-value), at most 20 MB, matched against known vulnerabilities with Grype.",
+            "x-file": {
+              "max_mb": 20,
+              "accept": [
+                ".json",
+                ".xml",
+                ".spdx"
+              ],
+              "when": {
+                "url_type": "sbom"
+              }
+            }
+          },
+          "poll_interval_sec": {
+            "type": "integer",
+            "title": "Scan every (seconds)",
+            "description": "0 scans only when Run scan is pressed.",
+            "default": 86400,
+            "minimum": 0,
+            "maximum": 31536000
+          },
+          "token": {
+            "type": "string",
+            "title": "Access token (private repository)",
+            "x-secret": true
+          },
+          "registry_username": {
+            "type": "string",
+            "title": "Registry user name"
+          },
+          "registry_password": {
+            "type": "string",
+            "title": "Registry password",
+            "x-secret": true
+          },
+          "ai_models": {
+            "type": "boolean",
+            "title": "Analyse AI models (Hugging Face)",
+            "default": false
+          },
+          "python_usage": {
+            "type": "boolean",
+            "title": "Analyse Python usage",
+            "default": false
+          },
+          "ansible": {
+            "type": "boolean",
+            "title": "Analyse Ansible",
+            "default": false
+          }
+        }
+      },
+      "outputs": [
+        {
+          "name": "packages",
+          "label": "Packages",
+          "columns": [
+            {
+              "name": "pkg_id",
+              "type": "String"
+            },
+            {
+              "name": "name",
+              "type": "String"
+            },
+            {
+              "name": "version",
+              "type": "String"
+            },
+            {
+              "name": "type",
+              "type": "String"
+            },
+            {
+              "name": "language",
+              "type": "String"
+            },
+            {
+              "name": "licenses",
+              "type": "String"
+            },
+            {
+              "name": "location",
+              "type": "String"
+            },
+            {
+              "name": "scan_xuid",
+              "type": "String"
+            },
+            {
+              "name": "source_url",
+              "type": "String"
+            }
+          ]
+        },
+        {
+          "name": "relationships",
+          "label": "Relationships",
+          "columns": [
+            {
+              "name": "from_pkg_id",
+              "type": "String"
+            },
+            {
+              "name": "to_pkg_id",
+              "type": "String"
+            },
+            {
+              "name": "rel_type",
+              "type": "String"
+            },
+            {
+              "name": "scan_xuid",
+              "type": "String"
+            },
+            {
+              "name": "source_url",
+              "type": "String"
+            }
+          ]
+        },
+        {
+          "name": "metadata",
+          "label": "Metadata",
+          "columns": [
+            {
+              "name": "url_type",
+              "type": "String"
+            },
+            {
+              "name": "scan_at",
+              "type": "Int64"
+            },
+            {
+              "name": "total_packages",
+              "type": "Int64"
+            },
+            {
+              "name": "total_rels",
+              "type": "Int64"
+            },
+            {
+              "name": "total_vulns",
+              "type": "Int64"
+            },
+            {
+              "name": "commit",
+              "type": "String"
+            },
+            {
+              "name": "scan_type",
+              "type": "String"
+            },
+            {
+              "name": "vuln_status",
+              "type": "String"
+            },
+            {
+              "name": "scan_xuid",
+              "type": "String"
+            },
+            {
+              "name": "source_url",
+              "type": "String"
+            }
+          ]
+        },
+        {
+          "name": "vulnerabilities",
+          "label": "Vulnerabilities",
+          "columns": [
+            {
+              "name": "pkg_id",
+              "type": "String"
+            },
+            {
+              "name": "vulnerability_id",
+              "type": "String"
+            },
+            {
+              "name": "severity",
+              "type": "String"
+            },
+            {
+              "name": "score",
+              "type": "Float64"
+            },
+            {
+              "name": "fixed_version",
+              "type": "String"
+            },
+            {
+              "name": "description",
+              "type": "String"
+            },
+            {
+              "name": "cve_urls",
+              "type": "String"
+            },
+            {
+              "name": "package_name",
+              "type": "String"
+            },
+            {
+              "name": "package_version",
+              "type": "String"
+            },
+            {
+              "name": "package_type",
+              "type": "String"
+            },
+            {
+              "name": "published_date",
+              "type": "String"
+            },
+            {
+              "name": "scan_xuid",
+              "type": "String"
+            },
+            {
+              "name": "source_url",
+              "type": "String"
+            }
+          ]
+        },
+        {
+          "name": "ai-models",
+          "label": "AI models",
+          "columns": [
+            {
+              "name": "model_id",
+              "type": "String"
+            },
+            {
+              "name": "name",
+              "type": "String"
+            },
+            {
+              "name": "revision",
+              "type": "String"
+            },
+            {
+              "name": "licence",
+              "type": "String"
+            },
+            {
+              "name": "task",
+              "type": "String"
+            },
+            {
+              "name": "datasets",
+              "type": "String"
+            },
+            {
+              "name": "completeness",
+              "type": "Float64"
+            },
+            {
+              "name": "missing",
+              "type": "String"
+            },
+            {
+              "name": "found_in",
+              "type": "String"
+            },
+            {
+              "name": "ai_bom",
+              "type": "String"
+            },
+            {
+              "name": "scan_xuid",
+              "type": "String"
+            },
+            {
+              "name": "source_url",
+              "type": "String"
+            }
+          ]
+        },
+        {
+          "name": "ai-findings",
+          "label": "AI model findings",
+          "columns": [
+            {
+              "name": "kind",
+              "type": "String"
+            },
+            {
+              "name": "id",
+              "type": "String"
+            },
+            {
+              "name": "severity",
+              "type": "String"
+            },
+            {
+              "name": "subject",
+              "type": "String"
+            },
+            {
+              "name": "location",
+              "type": "String"
+            },
+            {
+              "name": "title",
+              "type": "String"
+            },
+            {
+              "name": "detail",
+              "type": "String"
+            },
+            {
+              "name": "scanner",
+              "type": "String"
+            },
+            {
+              "name": "link",
+              "type": "String"
+            },
+            {
+              "name": "scan_xuid",
+              "type": "String"
+            },
+            {
+              "name": "source_url",
+              "type": "String"
+            }
+          ]
+        },
+        {
+          "name": "python-usage",
+          "label": "Python usage",
+          "columns": [
+            {
+              "name": "package_id",
+              "type": "String"
+            },
+            {
+              "name": "name",
+              "type": "String"
+            },
+            {
+              "name": "version",
+              "type": "String"
+            },
+            {
+              "name": "usage",
+              "type": "String"
+            },
+            {
+              "name": "words",
+              "type": "String"
+            },
+            {
+              "name": "scan_xuid",
+              "type": "String"
+            },
+            {
+              "name": "source_url",
+              "type": "String"
+            }
+          ]
+        },
+        {
+          "name": "ansible",
+          "label": "Ansible dependencies",
+          "columns": [
+            {
+              "name": "module",
+              "type": "String"
+            },
+            {
+              "name": "depends_on",
+              "type": "String"
+            },
+            {
+              "name": "kind",
+              "type": "String"
+            },
+            {
+              "name": "where",
+              "type": "String"
+            },
+            {
+              "name": "scan_xuid",
+              "type": "String"
+            },
+            {
+              "name": "source_url",
+              "type": "String"
+            }
+          ]
+        },
+        {
+          "name": "ansible-findings",
+          "label": "Ansible findings",
+          "columns": [
+            {
+              "name": "kind",
+              "type": "String"
+            },
+            {
+              "name": "id",
+              "type": "String"
+            },
+            {
+              "name": "severity",
+              "type": "String"
+            },
+            {
+              "name": "subject",
+              "type": "String"
+            },
+            {
+              "name": "location",
+              "type": "String"
+            },
+            {
+              "name": "title",
+              "type": "String"
+            },
+            {
+              "name": "detail",
+              "type": "String"
+            },
+            {
+              "name": "scanner",
+              "type": "String"
+            },
+            {
+              "name": "link",
+              "type": "String"
+            },
+            {
+              "name": "scan_xuid",
+              "type": "String"
+            },
+            {
+              "name": "source_url",
+              "type": "String"
+            }
+          ]
+        },
+        {
+          "name": "analysers",
+          "label": "Analyser status",
+          "columns": [
+            {
+              "name": "analyser",
+              "type": "String"
+            },
+            {
+              "name": "status",
+              "type": "String"
+            },
+            {
+              "name": "words",
+              "type": "String"
+            },
+            {
+              "name": "commit",
+              "type": "String"
+            },
+            {
+              "name": "rows_commit",
+              "type": "String"
+            },
+            {
+              "name": "rows_at",
+              "type": "Int64"
+            },
+            {
+              "name": "models",
+              "type": "Int64"
+            },
+            {
+              "name": "findings",
+              "type": "Int64"
+            },
+            {
+              "name": "packages",
+              "type": "Int64"
+            },
+            {
+              "name": "scan_xuid",
+              "type": "String"
+            },
+            {
+              "name": "source_url",
+              "type": "String"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "name": "run_scan",
+      "label": "Run scan",
+      "per": "target",
+      "confirm": "Scan this target in full now, and run its analysers?"
+    }
+  ],
+  "network": {
+    "tcp": [],
+    "hosts": [],
+    "public": {
+      "ports": [
+        443
+      ]
+    }
+  },
+  "limits": {
+    "memory_mb": 2048,
+    "cpu": 1,
+    "disk_mb": 10240
+  },
+  "shared_data": {
+    "entry": "bin/update-db",
+    "args": [],
+    "every": "24h",
+    "hosts": [
+      {
+        "host": "grype.anchore.io",
+        "ports": [
+          443
+        ]
+      }
+    ],
+    "disk_mb": 8192,
+    "memory_mb": 1024
+  }
+}
