@@ -23,13 +23,39 @@ each licence text into `LICENSES/third-party/`.
 
 ## Install on OtDots
 
-In the install's first organisation, open **Settings → Connector types → Import**:
+No ready-made packages are published: you build the connector and import it yourself.
+The packages you build are signed with your own key, so the import says **Not from
+OtDots: signed by <your key id>**; that is expected.
 
-- **Choose files** — the signed `.otconn` packages of a release (one per architecture), or
-- **From its repository** — this repository's address and a release tag; the packages are read
-  from the tag's `dist/` folder.
+1. **Get `otconn`**, the OtDots connector tool (Linux, amd64 or arm64):
+   <!-- where to download otconn: to be added -->
+   *download location to be announced*. Check its SHA-256 against the one published with it.
+2. **Clone this repository** at a release tag:
 
-Then install the version on an edge and create a connection of type `otdots.sbom`.
+   ```
+   git clone --branch <tag> https://github.com/CRA-tools/CRACY-SBOM-Connector.git
+   cd CRACY-SBOM-Connector
+   ```
+
+3. **Make your signing key**, once (it stays on your machine; never commit it):
+
+   ```
+   otconn keygen --name <publisher>
+   ```
+
+4. **Build and package** both architectures (about 10 minutes the first time; see
+   [Build, test, package](#build-test-package)):
+
+   ```
+   otconn package . --key ~/.config/otconn/<publisher>.key --arch amd64,arm64
+   ```
+
+   This writes `dist/otdots.sbom-<version>-linux-amd64.otconn` and `-linux-arm64.otconn`.
+5. **Import** them: in the install's first organisation open **Settings → Connector types →
+   Import → Choose files**, choose the packages, check the preview and press **Import**. An
+   install whose import policy is *Only OtDots' and our own* needs your public key
+   (`~/.config/otconn/<publisher>.pub`) entered in that policy first.
+6. Install the version on an edge and create a connection of type `otdots.sbom`.
 
 ## Pinned tool versions
 
