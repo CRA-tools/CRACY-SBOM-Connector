@@ -3,8 +3,11 @@
   "streams": [
     {"target": "bertopic",
      "address": {"name": "BERTopic", "url": "MaartenGr/BERTopic", "url_type": "repository",
-                 "poll_interval_sec": 0, "python_usage": true}}
+                 "poll_interval_sec": 0, "python_usage": true}},
+    {"target": "spdx",
+     "address": {"name": "firmware.spdx", "url_type": "sbom", "poll_interval_sec": 0},
+     "files": {"document": "tests/sbom/firmware.spdx"}}
   ],
-  "actions": {"run_scan": {"target": "bertopic"}},
+  "actions": {"run_scan": {"target": "spdx"}},
   "expect_rows": {"outputs": ["packages", "metadata", "python-usage", "analysers"], "within": 900}
 }

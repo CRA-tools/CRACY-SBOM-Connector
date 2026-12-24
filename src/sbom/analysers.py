@@ -24,6 +24,7 @@ SETTING = {AI_MODELS: "ai_models", PYTHON_USAGE: "python_usage", ANSIBLE: "ansib
 SHORT = {AI_MODELS: "AI models", PYTHON_USAGE: "Python usage", ANSIBLE: "Ansible"}
 
 OK, SKIPPED, FAILED, QUEUED, OFF = "ok", "skipped", "failed", "queued", "off"
+SCANNING, CANCELLED = "scanning", "cancelled"  # the scan row's alone (1.2.14)
 COMPLETE, INCOMPLETE = "complete", "incomplete"
 INCOMPLETE_RETRY = 24 * 3600
 

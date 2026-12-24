@@ -3,7 +3,7 @@
 For people who build, change, test or sign the connector. To use it you need nothing from this
 page: the CRACY installer builds and installs it for you (see the [README](../README.md)).
 
-An imported OtDots connector type, `otdots.sbom` 1.2.13 (connector contract 2 since
+An imported OtDots connector type, `otdots.sbom` 1.2.14 (connector contract 2 since
 1.2.0). It lists the packages of git repositories and registry images with
 **Syft**, reads uploaded CycloneDX and SPDX documents (`sbom` targets),
 matches them against known vulnerabilities with **Grype**, and can run the
@@ -170,7 +170,9 @@ Actions) and 91 Python usage rows.
 
 Scans run every `poll_interval_sec` (default a day; 0 = only on **Run
 scan**), one target at a time. **Run scan** (an action per target) scans at
-once and runs the analysers again. Nothing is rescanned while commit,
+once and runs the analysers again; while a scan of that target runs it is refused
+(*a scan of <address> is already running: its result shows when it ends*, 1.2.14),
+and once its result is out and only the analysers run it replaces them. Nothing is rescanned while commit,
 database and settings are unchanged. A restart keeps each target's
 schedule (1.2.6): a target is due when the interval since its
 last scan ends (a scan that keeps its result counts); one never scanned, or
@@ -202,7 +204,7 @@ and scan at once.
 | `python-usage` | each PyPI package: used / unused / not-checked, and the standard-library modules used |
 | `ansible`, `ansible-findings` | scansible's module dependencies and its weaknesses (Debian advisories) |
 | `analysers` | one per analyser: ok / skipped / failed / queued / off, the words, the commit it ran on |
-| | and the scan's own row, `analyser` `scan` (1.2.1): `failed` with why the scan failed (the fetch, Syft, Grype, the time limit, or a refused address when the target starts; secret values and URL credentials replaced by `***`; since 1.2.4 no path of the edge: the uploaded document's path reads as its file's name, a path in the scan's copy of the source as the path within the source (the copy itself as the source's address), any other absolute path of the edge as its last name, each also when quoted in its resolved form (a symlink or a `..`, since 1.2.5; secrets are replaced first), URLs, image references and a server's path quoted without its host untouched, the connection's log keeping the full words; cut at 4096 bytes), or `ok` once a scan's rows are out; a fresh `scan_xuid` each, never kept or replayed, none for a cancelled scan. An analyser whose source fetch fails says so on its own row. |
+| | and the scan's own row, `analyser` `scan` (1.2.1): `failed` with why the scan failed (the fetch, Syft, Grype, the time limit, or a refused address when the target starts; secret values and URL credentials replaced by `***`; since 1.2.4 no path of the edge: the uploaded document's path reads as its file's name, a path in the scan's copy of the source as the path within the source (the copy itself as the source's address), any other absolute path of the edge as its last name, each also when quoted in its resolved form (a symlink or a `..`, since 1.2.5; secrets are replaced first), URLs, image references and a server's path quoted without its host untouched, the connection's log keeping the full words; cut at 4096 bytes), or `ok` once a scan's rows are out; a fresh `scan_xuid` each, never kept or replayed. Since 1.2.14 `scanning` comes first when a scan starts, its `words` the scan time limit in seconds, and a scan cancelled before its result (a stop, a changed or removed target) says `cancelled`; a target refused when it starts says only `failed`, and one waiting for its turn says nothing. An analyser whose source fetch fails says so on its own row. |
 
 Every row carries `scan_xuid` and `source_url`. `metadata.url_type` says
 `github` / `docker` / `sbom`, the words of the platform's former built-in Syft connection.
@@ -277,7 +279,7 @@ reads, in every organisation, read-only.
   …", and scans run without vulnerabilities (`vuln_status: predates`;
   with `vulnerabilities` off, `off`).
 - **Air-gapped edges:** the operator loads a copy, `datumedge
-  connector-shared-load --id otdots.sbom --version 1.2.13 --file <archive>`;
+  connector-shared-load --id otdots.sbom --version 1.2.14 --file <archive>`;
   the archive holds what the updater writes (Grype's `6/` folder).
 - **Published date:** Grype's JSON report carries no publication date, so
   each `vulnerabilities` row's `published_date` comes from the same pinned
@@ -289,6 +291,22 @@ reads, in every organisation, read-only.
   none for that id or cannot be read (the scan still publishes its rows; why
   the dates are missing is logged once per copy while the connector runs, not on each scan; the copies are remembered in memory, so a restart logs it again). Rows a 1.1.0 scan stored and
   re-sends after an upgrade have no `published_date` until the next scan.
+- **Its date and size, reported** (1.2.14, for the SBOM app's Feeds page): the connection offers one value address,
+  `{"name":"vulnerability-database"}`. Its value is one JSON text,
+  `{"built":"…","rows":n,"reason":"…"}`: `built` is the build time `grype db
+  status` gives for the copy `$OTCONN_SHARED_DIR` names, `rows` the number of
+  vulnerability records in it (`vulnerability_handles`, counted once per copy),
+  `reason` why one of them is missing, in words, else `""`. With no usable copy
+  `built` is `""` and `rows` null: "the edge is still waiting for its first copy
+  of the vulnerability database", what Grype says of a copy it rejects, or the
+  sentence for an edge that predates shared data. No path of the edge is in it.
+  It is pushed at each start, and when the edge has another copy or the
+  outcome changes; the edge drops it where no tag is bound to it. The edge also
+  reads it (`read`, the value last told) as soon as a tag is bound, so one bound
+  later has it at once, and then at the tag's poll interval, never more often
+  than hourly (`min_poll_ms`); give the tag a day. A copy that could not be read
+  is tried again every 10 minutes. It runs beside the scans, so a long scan
+  does not hold it back, and it says the same with *Match vulnerabilities* off.
 - **Building without internet:** `otconn package --shared-from <dir>` checks
   an existing copy instead of running the updater.
 

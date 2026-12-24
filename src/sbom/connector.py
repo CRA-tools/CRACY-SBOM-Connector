@@ -26,6 +26,10 @@ ROWS_PER_SECOND = 5000  # the host takes at most 10 000 values a second per conn
 TICK = 2.0
 RETRY_AFTER_FAILURE = 3600
 PRUNE_EVERY = 24 * 3600
+# The value address that tells the vulnerability database's date and size (the
+# SBOM app's Feeds page); a copy that could not be read is tried again.
+DB_ADDRESS = {"name": "vulnerability-database"}
+DB_RETRY = 600
 
 SCAN_FULL, SCAN_REMATCH = "full", "rematch"
 # metadata.vuln_status: whether the scan matched vulnerabilities, so that an app
@@ -34,8 +38,9 @@ VULN_MATCHED, VULN_WAITING, VULN_PREDATES, VULN_OFF = "matched", "waiting", "pre
 # The Metadata output's url_type words (those of the platform's former
 # built-in Syft connection, kept).
 METADATA_URL_TYPE = {policy.REPOSITORY: "github", policy.IMAGE: "docker", policy.SBOM: "sbom"}
-# The scan's own row on the analysers output (T1906): failed with its reason,
-# or ok after a scan that ended well; never kept, never replayed.
+# The scan's own row on the analysers output: scanning when a scan
+# starts (its words the scan's time limit in seconds, 1.2.14), then failed with
+# its reason, ok after a scan that ended well, or cancelled; never kept, never replayed.
 SCAN_ROW = "scan"
 # A user:password@ part of any URL in an outside tool's words.
 _USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
@@ -122,6 +127,7 @@ class Target:
         self.run_scan = False
         self.published = False  # rows sent since this runtime started
         self.reported_ok = False  # this scan's scan row said ok (T1906)
+        self.scanning = False  # from a scan's start until its ok, failed or cancelled row is out
         self.cancel = None
         self.cut_short = False  # its last scan ended cancelled (T2008)
         # The copy this target was last scanned without ("" folder, or one
@@ -141,10 +147,13 @@ class SbomConnector(Connector):
         self.queue = []
         self.stopping = False
         self.worker = None
+        self.reporter = None  # tells the vulnerability database's date and size
         self.settings = {}
         self.memory_mb, self.cpus = _limits()
         self.last_prune = 0.0
         self.db = None
+        self.db_cancel = tools.Cancel()
+        self.db_told = None  # the value last told of the database, for read
         self.dates_unread = set()  # the copies (db.folder) whose missing dates were logged
         self.tmp_dir = ""  # init sets it; failure words name no path under it (T1965)
 
@@ -200,6 +209,9 @@ class SbomConnector(Connector):
             if self.worker is None:
                 self.worker = threading.Thread(target=self._loop, name="sbom-worker", daemon=True)
                 self.worker.start()
+            if self.reporter is None:
+                self.reporter = threading.Thread(target=self._report_db, name="sbom-vulndb", daemon=True)
+                self.reporter.start()
             self.lock.notify_all()
         # Reported outside the lock: the row's write may wait on the host socket.
         for t in refused:
@@ -224,6 +236,44 @@ class SbomConnector(Connector):
         poll = t.poll()
         t.next_at = state["at"] + poll if poll else None
 
+    def _timeout(self):
+        return int(self.settings.get("timeout_sec", 600))
+
+    def _report_db(self):
+        """Pushes the vulnerability database's date and size: at the start,
+        then when the edge has another copy or the outcome changes. Beside the
+        scans, so a long one does not hold it back. The edge drops the value
+        where no tag is bound to its address."""
+        told, copy, again = None, None, 0.0
+        while not self.stopping and self.db is not None:
+            now = self.db.copy()
+            if told is None or now != copy or (again and time.monotonic() >= again):
+                try:
+                    got = self.db.status(self.db_cancel)
+                except tools.Stopped:
+                    return
+                except Exception as e:  # a bug: said, and tried again
+                    self.log("the vulnerability database's status: %s" % traceback.format_exc(limit=5), "error")
+                    got = {"built": "", "rows": None,
+                           "reason": "the connector failed (%s); its log has the detail" % type(e).__name__}
+                copy = now
+                again = time.monotonic() + DB_RETRY if got["reason"] and now else 0.0
+                if got != told:
+                    self.db_told = {"address": DB_ADDRESS, "value": json.dumps(got, separators=(",", ":")),
+                                    "timestamp": now_ms()}
+                    self.values([self.db_told])
+                    told = got
+            with self.lock:
+                if not self.stopping:
+                    self.lock.wait(TICK)
+
+    def read(self, args):
+        """The edge reads a bound value address at its poll interval, and at
+        once when a tag is bound: the value last told, so a tag bound after
+        the push has it too. None before the first one was told."""
+        told = self.db_told
+        return {"values": [told for a in args.get("addresses") or [] if told and a == DB_ADDRESS]}
+
     def _vulns_on(self):
         return bool(self.settings.get("vulnerabilities", True))
 
@@ -245,6 +295,7 @@ class SbomConnector(Connector):
             waiting = [t for t in self.targets.values() if t.queued and not t.cancel]
             for t in running:
                 t.cancel.set(an.W_STOPPED)
+            self.db_cancel.set(an.W_STOPPED)
             self.lock.notify_all()
         if self.worker:
             self.worker.join(8)
@@ -293,6 +344,9 @@ class SbomConnector(Connector):
                 raise ValueError("that target is not running on this connection")
             if t.error:
                 raise ValueError(t.error)
+            if t.scanning and not t.cancel.is_set():
+                raise ValueError("a scan of %s is already running: its result shows when it ends"
+                                 % _redact(t.url, t.secrets))
             t.run_scan = True
             if t.cancel and not t.cancel.is_set() and not t.queued:
                 t.cancel.set(an.W_REPLACED)
@@ -336,12 +390,16 @@ class SbomConnector(Connector):
                 t.cancel = tools.Cancel()
                 t.reported_ok = False
                 t.cut_short = False
+                t.scanning = True
             ok = False
+            self._report(t, an.SCANNING, str(self._timeout()))
             try:
                 self._scan(t, run_scan)
                 ok = True
             except tools.Stopped:
                 t.cut_short = True
+                if not t.reported_ok:  # cancelled in the analysers: the scan itself ended well
+                    self._report(t, an.CANCELLED)
             except (tools.ToolFailed, ValueError, OSError) as e:
                 self.log("scan of %s failed: %s" % (t.url, e), "error")
                 self._report_failed(t, str(e))
@@ -350,6 +408,7 @@ class SbomConnector(Connector):
                 self._report_failed(t, "the connector failed (%s); its log has the detail" % type(e).__name__)
             with self.lock:
                 t.cancel = None
+                t.scanning = False
                 if self.targets.get(t.id) is t:
                     poll = t.poll()
                     if ok:
@@ -431,6 +490,8 @@ class SbomConnector(Connector):
             self.rows(t.id, "analysers", [row])
         except Exception as e:  # the host is gone: nothing more to tell
             self.log("could not report the scan of %s as %s: %s" % (t.url, status, e), "warn")
+        if status != an.SCANNING:
+            t.scanning = False  # its result is out: from here a Run scan replaces the analysers
 
     def _report_failed(self, t, words):
         """A failed scan's row, unless this scan already said ok: what fails after
@@ -455,7 +516,7 @@ class SbomConnector(Connector):
     def _scan(self, t, run_scan):
         cancel = t.cancel
         vulns_on = self._vulns_on()
-        timeout = int(self.settings.get("timeout_sec", 600))
+        timeout = self._timeout()
         state = self.store.load(t.key) or {}
         state.pop("cut", None)  # saved with the scan's own state when it ends well
         work = tempfile.mkdtemp(prefix="scan-", dir=self.tmp_dir)

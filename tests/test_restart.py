@@ -37,6 +37,7 @@ class Restart(unittest.TestCase):
         c = connector.SbomConnector()
         c.log = lambda message, level="info": None
         c.link = lambda connected, reason="": None
+        c.values = lambda items: None  # the database's status: test_vulndb.py
         c.rows = lambda target, output, rows: None
         c._scan = self._scan
         env = {"OTCONN_DATA_DIR": os.path.join(self.state, "data"), "TMPDIR": os.path.join(self.state, "tmp")}

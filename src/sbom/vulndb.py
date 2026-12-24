@@ -132,6 +132,25 @@ def published_dates(folder, ids):
     return out
 
 
+def count(folder):
+    """How many vulnerability records the copy in folder holds (table
+    vulnerability_handles). Raises OSError or sqlite3.Error when it cannot be
+    read."""
+    if sqlite3 is None:
+        raise OSError("this Python has no sqlite3 module")
+    path = os.path.join(folder, DB_FILE)
+    if not os.path.isfile(path):
+        raise OSError("%s is not in the shared copy" % DB_FILE)
+    con = sqlite3.connect("file:%s?mode=ro&immutable=1" % quote(path), uri=True)
+    try:
+        return int(con.execute("SELECT count(*) FROM vulnerability_handles").fetchone()[0])
+    finally:
+        con.close()
+
+
+NO_COPY = "the edge is still waiting for its first copy of the vulnerability database"
+
+
 class SharedDB:
     """The copy a connection reads: Grype opens it afresh at every scan,
     through the edge's `current` link, so a newer copy is used from the next
@@ -161,6 +180,39 @@ class SharedDB:
             return ""
         real = os.path.realpath(self.folder)
         return real if os.path.isfile(os.path.join(real, DB_FILE)) else ""
+
+    def status(self, cancel=None):
+        """{"built", "rows", "reason"} of the copy `current` names now (the
+        SBOM app's Feeds page): when Grype says it was
+        built, its records counted, and why one of them is missing, in words
+        that name no folder of the edge."""
+        if self.predates():
+            return {"built": "", "rows": None, "reason": PREDATES}
+        copy = self.copy()
+        if not copy:
+            return {"built": "", "rows": None, "reason": NO_COPY}
+        shared = os.path.dirname(copy)
+
+        def words(e):
+            return str(e).replace(copy, "the copy").replace(self.folder, "the copy").replace(shared, "the copy")
+
+        try:
+            out, _ = tools.run([self.grype, "db", "status", "-o", "json"], STATUS_TIMEOUT, cancel,
+                               env=env(copy), what="grype db status")
+            d = json.loads(out)
+            when = str(d.get("built") or "") if d.get("valid") else ""
+            why = "" if when else "Grype does not accept this copy%s" % (
+                ": " + words(d["error"]) if d.get("error") else "")
+        except tools.ToolFailed as e:
+            when, why = "", words(e)
+        except (ValueError, AttributeError):
+            when, why = "", "grype db status gave an answer that is not JSON"
+        if not when:
+            return {"built": "", "rows": None, "reason": why}
+        try:
+            return {"built": when, "rows": count(copy), "reason": ""}
+        except (OSError,) + DB_ERRORS as e:
+            return {"built": when, "rows": None, "reason": "its records could not be counted: " + words(e)}
 
     def published(self, ids):
         """(published_dates of ids from this copy, "" or why there are

@@ -1,6 +1,6 @@
 """A scan's own row on the analysers output (T1906): a failed scan says why
-within seconds, a scan that ends well says ok, a cancelled one says nothing,
-and the row is never kept for a replay."""
+within seconds, a scan that ends well says ok, a cancelled one cancelled; each
+says scanning first (1.2.14), a second Run scan meanwhile is refused; and the row is never kept for a replay."""
 
 import os
 import re
@@ -29,6 +29,7 @@ class ScanRow(unittest.TestCase):
         self.c.rows = self._rows
         self.c.log = lambda message, level="info": None
         self.c.link = lambda connected, reason="": None
+        self.c.values = lambda items: None  # the database's status: test_vulndb.py
         env = {"OTCONN_DATA_DIR": os.path.join(self.state, "data"), "TMPDIR": os.path.join(self.state, "tmp")}
         with mock.patch.dict(os.environ, env):
             self.c.init({"settings": {"vulnerabilities": False, "timeout_sec": 60}, "state_dir": self.state})
@@ -58,8 +59,12 @@ class ScanRow(unittest.TestCase):
                 self.cond.wait(0.2)
         return self._scan_rows()
 
-    def _scan_rows(self):
+    def _all_scan_rows(self):
         return [r for _, o, rows in self.events if o == "analysers" for r in rows if r["analyser"] == "scan"]
+
+    def _scan_rows(self):
+        """How each scan ended: its scan rows but the scanning one."""
+        return [r for r in self._all_scan_rows() if r["status"] != "scanning"]
 
     def test_a_failed_fetch_says_why_and_is_not_kept(self):
         with mock.patch.object(scan, "head", side_effect=tools.ToolFailed("repository not found")):
@@ -69,7 +74,7 @@ class ScanRow(unittest.TestCase):
         r = rows[0]
         self.assertEqual((r["status"], r["words"], r["source_url"]), ("failed", "repository not found", URL))
         self.assertTrue(r["scan_xuid"])
-        self.assertEqual([o for _, o, _ in self.events], ["analysers"])  # nothing else published
+        self.assertEqual([o for _, o, _ in self.events], ["analysers"] * 2)  # scanning, failed; nothing else
         t = self.c.targets["t1"]
         self.assertIsNone(self.c.store.get_rows(t.key, "analysers"))
         self.assertFalse(t.published)  # a later keep still replays the stored outputs
@@ -106,11 +111,63 @@ class ScanRow(unittest.TestCase):
             rows = self.scan_rows()
         self.assertEqual(rows[0]["words"], "the connector failed (RuntimeError); its log has the detail")
 
-    def test_a_cancelled_scan_says_nothing(self):
+    def test_a_cancelled_scan_says_cancelled(self):
         with mock.patch.object(scan, "head", side_effect=tools.Stopped()):
             self.start()
-            time.sleep(1.5)
-        self.assertEqual(self._scan_rows(), [])
+            self.scan_rows()
+        self.assertEqual([(r["status"], r["words"], r["source_url"]) for r in self._all_scan_rows()],
+                         [("scanning", "60", URL), ("cancelled", "", URL)])
+
+    def test_a_scan_says_scanning_first_and_a_second_run_scan_is_refused_until_it_ends(self):
+        started, go = threading.Event(), threading.Event()
+
+        def head(url, token, cancel):
+            started.set()
+            go.wait(20)
+            raise tools.ToolFailed("repository not found")
+        with mock.patch.object(scan, "head", side_effect=head):
+            self.start()
+            self.assertTrue(started.wait(20))
+            t = self.c.targets["t1"]
+            # The row is out before the scan's first step, its words the time limit in seconds.
+            self.assertEqual([(r["status"], r["words"], r["source_url"]) for r in self._all_scan_rows()],
+                             [("scanning", "60", URL)])
+            with self.assertRaises(ValueError) as e:
+                self.c.action({"name": "run_scan", "target": "t1"})
+            self.assertEqual(str(e.exception), "a scan of %s is already running: its result shows when it ends" % URL)
+            self.assertFalse(t.cancel.is_set())  # the running scan goes on, and nothing waits behind it
+            self.assertFalse(t.queued or t.run_scan)
+            go.set()
+            self.assertEqual([r["status"] for r in self.scan_rows()], ["failed"])
+            deadline = time.time() + 10
+            while t.scanning and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertIn("started", self.c.action({"name": "run_scan", "target": "t1"})["message"])
+            self.assertEqual([r["status"] for r in self.scan_rows(2)], ["failed", "failed"])
+        self.assertEqual([r["status"] for r in self._all_scan_rows()], ["scanning", "failed"] * 2)
+
+    def test_a_run_scan_in_the_analysers_phase_replaces_it_and_the_scan_stays_ok(self):
+        inside = threading.Event()
+
+        def analysers(t, run_scan, commit, doc, tree, state, cancel, work, published):
+            inside.set()
+            for _ in range(200):
+                cancel.check()
+                time.sleep(0.05)
+        patches = self._good_scan() + [mock.patch.object(self.c, "_analysers", side_effect=analysers)]
+        for p in patches:
+            p.start()
+        try:
+            self.start()
+            self.assertTrue(inside.wait(20))
+            inside.clear()
+            self.assertIn("started", self.c.action({"name": "run_scan", "target": "t1"})["message"])
+            self.assertTrue(inside.wait(20))
+            self.c.stop({})
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual([r["status"] for r in self._all_scan_rows()], ["scanning", "ok"] * 2)
 
     def test_the_reason_is_cut(self):
         with mock.patch.object(scan, "head", side_effect=tools.ToolFailed("x" * 10000)):
