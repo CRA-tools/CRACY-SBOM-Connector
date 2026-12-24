@@ -140,6 +140,122 @@ class VulnDBTest(unittest.TestCase):
         self.assertEqual(old_edge.built(), "")
         self.assertIn("predates shared data", vulndb.PREDATES)
 
+    # The date and size told to the SBOM app's Feeds page.
+
+    def real_db(self, folder, rows):
+        """A SQLite file with the one table the count reads, in folder."""
+        os.makedirs(os.path.join(folder, "6"))
+        con = sqlite3.connect(os.path.join(folder, "6", "vulnerability.db"))
+        con.execute("CREATE TABLE vulnerability_handles (id INTEGER PRIMARY KEY, name TEXT)")
+        con.executemany("INSERT INTO vulnerability_handles (name) VALUES (?)", [("CVE-%d" % i,) for i in range(rows)])
+        con.commit()
+        con.close()
+
+    def grype_says(self, answer):
+        """A grype whose db status prints answer, whatever the copy."""
+        path = os.path.join(self.fake, "grype-says")
+        with open(path, "w") as fh:
+            fh.write("#!/bin/sh\nprintf '%%s' '%s'\n" % answer)
+        os.chmod(path, 0o755)
+        return path
+
+    def shared_with(self, gen, rows):
+        shared = os.path.join(self.dir, "connector_shared")
+        self.real_db(os.path.join(shared, gen), rows)
+        link = os.path.join(shared, "current")
+        if os.path.lexists(link):
+            os.remove(link)
+        os.symlink(gen, link)
+        return link
+
+    def test_status_gives_the_build_time_and_the_counted_records(self):
+        grype = self.grype_says(json.dumps({"built": BUILT, "valid": True}))
+        db = vulndb.SharedDB(self.shared_with("gen-1", 3), grype=grype)
+        self.assertEqual(db.status(), {"built": BUILT, "rows": 3, "reason": ""})
+
+    def test_status_says_why_there_is_none(self):
+        self.assertEqual(vulndb.SharedDB("", grype=self.grype).status(),
+                         {"built": "", "rows": None, "reason": vulndb.PREDATES})
+        waiting = vulndb.SharedDB(os.path.join(self.dir, "connector_shared", "current"), grype=self.grype)
+        self.assertEqual(waiting.status(), {"built": "", "rows": None, "reason": vulndb.NO_COPY})
+        link = self.shared_with("gen-1", 1)
+        real = os.path.realpath(link)
+        rejected = self.grype_says(json.dumps({"built": BUILT, "valid": False, "error": "bad checksum in %s/6" % real}))
+        got = vulndb.SharedDB(link, grype=rejected).status()
+        self.assertEqual((got["built"], got["rows"]), ("", None))
+        self.assertEqual(got["reason"], "Grype does not accept this copy: bad checksum in the copy/6")
+        self.assertEqual(vulndb.SharedDB(link, grype=self.grype_says("no")).status()["reason"],
+                         "grype db status gave an answer that is not JSON")
+
+    def test_status_keeps_the_date_of_a_copy_it_cannot_count(self):
+        self.assertEqual(self.updater(self.staging).returncode, 0)  # the stand-in's db is no SQLite file
+        got = vulndb.SharedDB(self.edge_copy(), grype=self.grype).status()
+        self.assertEqual((got["built"], got["rows"]), (BUILT, None))
+        self.assertIn("its records could not be counted: ", got["reason"])
+        self.assertNotIn(self.dir, got["reason"])
+
+    def test_the_status_is_told_at_the_start_and_for_a_new_copy_only(self):
+        from sbom import connector
+        grype = self.grype_says(json.dumps({"built": BUILT, "valid": True}))
+        link = os.path.join(self.dir, "connector_shared", "current")
+        c = connector.SbomConnector()
+        c.db, sent, asked = vulndb.SharedDB(link, grype=grype), [], []
+        c.values = sent.extend
+        status = c.db.status
+        c.db.status = lambda cancel=None: asked.append(1) or status(cancel)
+        real_wait, steps = c.lock.wait, iter([
+            lambda: None,                          # still waiting for a first copy: nothing more to say
+            lambda: self.shared_with("gen-1", 2),  # the first download landed
+            lambda: None,                          # the same copy
+            lambda: self.shared_with("gen-2", 5),  # the edge swapped in a newer one
+            lambda: setattr(c, "stopping", True)])
+        c.lock.wait = lambda timeout=None: next(steps)()
+        c._report_db()
+        c.lock.wait = real_wait
+        self.assertEqual([json.loads(i["value"])["rows"] for i in sent], [None, 2, 5])
+        self.assertEqual(json.loads(sent[0]["value"])["reason"], vulndb.NO_COPY)
+        self.assertEqual({json.dumps(i["address"]) for i in sent}, {'{"name": "vulnerability-database"}'})
+        self.assertEqual(len(asked), 3)  # counted once per copy
+        # A tag bound later reads what was last told; another address has none.
+        self.assertEqual(c.read({"addresses": [connector.DB_ADDRESS, {"name": "other"}]}), {"values": [sent[-1]]})
+        self.assertEqual(connector.SbomConnector().read({"addresses": [connector.DB_ADDRESS]}), {"values": []})
+
+    def told(self, status, steps):
+        """What _report_db told with this status(), and how often it asked;
+        steps run one at each wait, the clock being the last one's answer."""
+        from unittest import mock
+        from sbom import connector
+        c, sent, asked, clock = connector.SbomConnector(), [], [], [0.0]
+        c.db = vulndb.SharedDB(self.shared_with("gen-1", 2), grype=self.grype)
+        c.values, c.log = sent.extend, lambda *a: None
+        c.db.status = lambda cancel=None: asked.append(1) or status(len(asked))
+        steps = iter(steps + [None])
+
+        def wait(timeout=None):
+            at = next(steps)
+            if at is None:
+                c.stopping = True
+            else:
+                clock[0] = at
+        c.lock.wait = wait
+        with mock.patch.object(connector.time, "monotonic", lambda: clock[0]):
+            c._report_db()
+        return [json.loads(i["value"]) for i in sent], len(asked)
+
+    def test_a_copy_that_could_not_be_read_is_tried_again_after_ten_minutes(self):
+        bad, good = {"built": "", "rows": None, "reason": "no"}, {"built": BUILT, "rows": 2, "reason": ""}
+        self.assertEqual(self.told(lambda n: bad if n < 3 else good, [1.0, 599.0, 600.0, 601.0, 1200.0, 9999.0]),
+                         ([bad, good], 3))
+
+    def test_a_bug_in_the_status_is_told_in_words_and_tried_again(self):
+        def status(n):
+            if n == 1:
+                raise KeyError("x")
+            raise tools.Stopped("stopped")
+        sent, asked = self.told(status, [600.0, 1200.0])
+        self.assertEqual(([s["reason"] for s in sent], asked),
+                         (["the connector failed (KeyError); its log has the detail"], 2))
+
     def test_one_scan_keeps_the_copy_it_started_with(self):
         self.assertEqual(self.updater(self.staging).returncode, 0)
         current = self.edge_copy()
@@ -455,6 +571,9 @@ class RealGrypeTest(unittest.TestCase):
                   env={"SYFT_CHECK_FOR_APP_UPDATE": "false"})
         db = vulndb.SharedDB(os.path.join(shared, "current")).pinned()
         self.assertEqual(db.built(), built)
+        status = db.status()
+        self.assertEqual((status["built"], status["reason"]), (built, ""))
+        self.assertGreater(status["rows"], 100000)
         found = db.match(sbom, os.path.join(work, "grype.json"), 300, tools.Cancel())
         self.assertTrue(any(m["artifact"]["name"] == "django" for m in found["matches"]))
         dates, why = db.published(scan.vulnerability_ids(found))

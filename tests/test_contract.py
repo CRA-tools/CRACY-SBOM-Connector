@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -118,6 +119,20 @@ class SharedData(Contract):
         else:
             self.assertEqual(link["state"], "disconnected")
             self.assertIn("this edge predates shared data", link["reason"])
+
+    def test_the_database_status_is_pushed_with_matching_off_too(self):
+        """The SBOM app's Feeds page reads it."""
+        self.link_after_start(False)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not any(e["event"] == "values" for e in self.events):
+            self.call("health", {})
+            time.sleep(0.1)
+        items = [i for e in self.events if e["event"] == "values" for i in e["items"]]
+        self.assertEqual(len(items), 1, self.events)
+        self.assertEqual(items[0]["address"], {"name": "vulnerability-database"})
+        got = json.loads(items[0]["value"])
+        self.assertEqual((got["built"], got["rows"]), ("", None))
+        self.assertIn("waiting for its first copy" if self.shared else "predates shared data", got["reason"])
 
     def test_vulnerabilities_off_need_no_shared_data(self):
         self.assertEqual(self.link_after_start(False)["state"], "connected")

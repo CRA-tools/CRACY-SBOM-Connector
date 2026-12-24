@@ -1,7 +1,7 @@
 {
   "contract": 2,
   "id": "otdots.sbom",
-  "version": "1.2.13",
+  "version": "1.2.14",
   "repository": "https://github.com/otdots/sbom-connector",
   "name": "SBOM and vulnerabilities",
   "description": "Lists the packages of git repositories and registry images with Syft, or reads an uploaded CycloneDX or SPDX document, matches them against known vulnerabilities with Grype, and can run the CRACY analysers (AI models, Python usage, Ansible) on repositories.",
@@ -17,6 +17,7 @@
     "args": []
   },
   "capabilities": [
+    "poll",
     "subscribe",
     "actions"
   ],
@@ -56,6 +57,25 @@
     }
   },
   "addresses": [
+    {
+      "kind": "value",
+      "label": "Vulnerability database",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "enum": [
+              "vulnerability-database"
+            ],
+            "title": "What to read",
+            "default": "vulnerability-database"
+          }
+        }
+      }
+    },
     {
       "kind": "stream",
       "label": "{url}{document}",
@@ -602,7 +622,8 @@
   "limits": {
     "memory_mb": 2048,
     "cpu": 1,
-    "disk_mb": 10240
+    "disk_mb": 10240,
+    "min_poll_ms": 3600000
   },
   "shared_data": {
     "entry": "bin/update-db",

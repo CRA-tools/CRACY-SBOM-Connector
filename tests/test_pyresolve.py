@@ -245,6 +245,7 @@ class InTheScan(unittest.TestCase):
         self.c.rows = self._rows
         self.c.log = lambda message, level="info": None
         self.c.link = lambda connected, reason="": None
+        self.c.values = lambda items: None  # the database's status: test_vulndb.py
         env = {"OTCONN_DATA_DIR": os.path.join(self.state, "data"), "TMPDIR": os.path.join(self.state, "tmp")}
         with mock.patch.dict(os.environ, env):
             self.c.init({"settings": {"vulnerabilities": False, "timeout_sec": 60}, "state_dir": self.state})
@@ -267,7 +268,8 @@ class InTheScan(unittest.TestCase):
         return self._scan_rows()
 
     def _scan_rows(self):
-        return [r for _, o, rows in self.events if o == "analysers" for r in rows if r["analyser"] == "scan"]
+        return [r for _, o, rows in self.events if o == "analysers" for r in rows
+                if r["analyser"] == "scan" and r["status"] != "scanning"]
 
     def clone(self, url, token, tree, commit, timeout, cancel):
         _touch(tree, "pyproject.toml", PYPROJECT)

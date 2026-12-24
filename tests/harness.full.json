@@ -11,6 +11,6 @@
      "address": {"name": "firmware.spdx", "url_type": "sbom", "poll_interval_sec": 0},
      "files": {"document": "tests/sbom/firmware.spdx"}}
   ],
-  "actions": {"run_scan": {"target": "setfit"}},
+  "actions": {"run_scan": {"target": "spdx"}},
   "expect_rows": {"outputs": ["packages", "vulnerabilities", "metadata", "ai-models", "python-usage", "analysers"], "within": 900}
 }
