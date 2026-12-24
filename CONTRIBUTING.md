@@ -12,7 +12,7 @@ Thank you for helping. Issues and pull requests are welcome.
 
 1. Fork the repository and create a branch from `main`.
 2. Keep the change focused; add or update tests for what you change.
-3. Run the tests locally (see the README) and make sure the CI checks pass.
+3. Run the tests locally (see [docs/DEVELOPING.md](docs/DEVELOPING.md)) and make sure the CI checks pass.
 4. Update the documentation when behaviour changes.
 5. Sign off your commits (`git commit -s`) to confirm the
    [Developer Certificate of Origin](https://developercertificate.org/).
